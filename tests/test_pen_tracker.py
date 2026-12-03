@@ -83,6 +83,100 @@ def test_track_rejects_a_tip_sitting_on_the_fingers(hand_landmarks_from_video) -
     assert not PenTracker._tip_is_on_the_hand(good, [thumb_px, index_px], height)
 
 
+class _Landmark:
+    def __init__(self, x: float, y: float) -> None:
+        self.x = x
+        self.y = y
+
+
+def _pinch_holding(tip, back, *, shift=(0.0, 0.0), width=480, height=720):
+    """A writing pinch on the shaft, short of the lead, in normalized landmark coords."""
+    tip_arr = np.array(tip, float) + np.array(shift, float)
+    back_arr = np.array(back, float) + np.array(shift, float)
+    axis = tip_arr - back_arr
+    axis = axis / np.linalg.norm(axis)
+    normal = np.array([-axis[1], axis[0]])
+    index_tip = tip_arr - axis * 70
+    thumb_tip = index_tip + normal * 16
+    index_mcp = index_tip - axis * 150
+    pixels = {4: thumb_tip, 5: index_mcp, 8: index_tip}
+    landmarks = []
+    for index in range(21):
+        point = pixels.get(index, np.zeros(2))
+        landmarks.append(_Landmark(float(point[0] / width), float(point[1] / height)))
+    return landmarks
+
+
+def test_track_keeps_the_tip_when_the_hand_covers_it() -> None:
+    tip, back = (300, 520), (180, 80)
+    tracker = PenTracker()
+    visible = _synthetic_pencil(tip=tip, back=back)
+    hand = _pinch_holding(tip, back)
+    seen = None
+    for _ in range(3):
+        seen = tracker.track(visible, hand)
+    assert seen is not None
+    assert not seen.occluded
+    assert np.linalg.norm(np.array(seen.tip) - tip) < 8
+
+    shift = (36.0, -24.0)
+    covered = np.full((720, 480, 3), (110, 165, 205), np.uint8)
+    hidden = tracker.track(covered, _pinch_holding(tip, back, shift=shift))
+    assert hidden is not None
+    assert hidden.occluded
+    assert np.linalg.norm(np.array(hidden.tip) - (np.array(tip) + shift)) < 18
+
+
+def test_track_follows_the_visible_shaft_when_the_tip_is_covered() -> None:
+    tip, back = (300.0, 520.0), (180.0, 80.0)
+    tracker = PenTracker()
+    seen = None
+    for _ in range(3):
+        seen = tracker.track(_synthetic_pencil(tip=tip, back=back))
+    assert seen is not None and not seen.occluded
+
+    shift = np.array((28.0, -16.0))
+    moved_tip = tuple(np.array(tip) + shift)
+    moved_back = tuple(np.array(back) + shift)
+    covered = _synthetic_pencil(tip=moved_tip, back=moved_back)
+    axis = np.array(moved_tip) - np.array(moved_back)
+    axis = axis / np.linalg.norm(axis)
+    normal = np.array([-axis[1], axis[0]])
+    tip_arr = np.array(moved_tip)
+    start = tip_arr - axis * 45
+    quad = np.array(
+        [
+            start + normal * 14,
+            tip_arr + axis * 12 + normal * 14,
+            tip_arr + axis * 12 - normal * 14,
+            start - normal * 14,
+        ],
+        np.int32,
+    )
+    cv2.fillPoly(covered, [quad], (110, 165, 205))
+
+    hidden = tracker.track(covered)
+    assert hidden is not None
+    assert hidden.occluded
+    assert np.linalg.norm(np.array(hidden.tip) - moved_tip) < 20
+
+
+def test_track_does_not_invent_a_tip_for_an_open_hand() -> None:
+    tip, back = (300, 520), (180, 80)
+    tracker = PenTracker()
+    seen = None
+    for _ in range(3):
+        seen = tracker.track(_synthetic_pencil(tip=tip, back=back), _pinch_holding(tip, back))
+    wide = _pinch_holding(tip, back)
+    # Pull the thumb far from the index so this is no longer a writing pinch.
+    wide[4] = _Landmark(0.05, 0.05)
+    covered = np.full((720, 480, 3), (110, 165, 205), np.uint8)
+    held = tracker.track(covered, wide)
+    assert held is not None
+    assert not held.occluded
+    assert held.tip == seen.tip
+
+
 def test_track_ignores_dark_streak_without_a_sharpened_point() -> None:
     tracker = PenTracker()
     steady = _synthetic_pencil()

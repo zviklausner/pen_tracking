@@ -68,6 +68,7 @@ def _shift_pen(
         axis=detection.axis,
         confidence=detection.confidence,
         from_hand=detection.from_hand,
+        occluded=detection.occluded,
     )
 
 

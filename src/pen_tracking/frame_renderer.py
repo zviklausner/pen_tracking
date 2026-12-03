@@ -111,11 +111,16 @@ def _draw_pen(
     radius = max(6, thickness + 2)
     cv2.circle(frame, grip, radius, (0, 0, 0), -1)
     cv2.circle(frame, grip, max(4, thickness), color, -1)
-    cv2.circle(frame, tip, radius + 2, (0, 0, 0), -1)
-    cv2.circle(frame, tip, radius, tip_color, -1)
+    hidden = bool(getattr(pen, "occluded", False))
+    label = "HIDDEN TIP" if hidden else "PEN TIP"
+    cv2.circle(frame, tip, radius + 2, (0, 0, 0), 2 if hidden else -1)
+    if hidden:
+        cv2.circle(frame, tip, radius, tip_color, 2)
+    else:
+        cv2.circle(frame, tip, radius, tip_color, -1)
     cv2.putText(
         frame,
-        "PEN TIP",
+        label,
         (tip[0] + 10, tip[1] - 10),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.5,
@@ -124,7 +129,7 @@ def _draw_pen(
     )
     cv2.putText(
         frame,
-        "PEN TIP",
+        label,
         (tip[0] + 10, tip[1] - 10),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.5,

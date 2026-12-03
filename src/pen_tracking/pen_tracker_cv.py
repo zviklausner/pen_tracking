@@ -20,6 +20,7 @@ class PenDetectionResult:
     axis: tuple[float, float]
     confidence: float
     from_hand: bool = True
+    occluded: bool = False
 
 
 @dataclass(frozen=True)
@@ -35,7 +36,7 @@ class _ShaftSegment:
 
 
 class PenTracker:
-    """Estimates pen tip from hand pose; vision only refines when the pen is visible."""
+    """Estimates the pen tip from its appearance, and from the grip when the hand covers it."""
 
     def __init__(
         self,
@@ -73,6 +74,10 @@ class PenTracker:
         self._rejected = 0
         self._history: deque[PenDetectionResult] = deque(maxlen=history_size)
         self._shaft_length_px: float | None = None
+        # Distance from the thumb–index grip to the lead, learned while the tip is visible.
+        self._tip_past_grip: float | None = None
+        # Full length from the visible upper end to the lead, learned while the tip is visible.
+        self._known_length: float | None = None
         # Full-frame detection height while a crop is being searched. None keeps
         # every shaft fraction on the image that was actually passed in.
         self._fraction_h: int | None = None
@@ -148,17 +153,13 @@ class PenTracker:
         if raw is not None and self._tip_is_on_paper(frame_bgr, raw):
             # A tip on blank paper is always wrong; drop it rather than lock onto drift.
             raw = None
+        lost_the_grip = False
         if raw is not None and hand_hint is not None and self._shaft_misses_the_grip(
             raw, hand_hint, frame_height
         ):
             # Line drifted beside the pen instead of through the fingers.
             raw = None
-            if self._last is not None and self._shaft_misses_the_grip(
-                self._last, hand_hint, frame_height
-            ):
-                self._last = None
-                self._history.clear()
-                self._shaft_length_px = None
+            lost_the_grip = True
         if raw is not None:
             self._missed = 0
             if self._is_outlier(raw, frame_height):
@@ -170,8 +171,31 @@ class PenTracker:
                 self._last = None
                 self._shaft_length_px = None
             self._rejected = 0
+            self._remember_length(raw)
+            self._remember_tip_reach(raw, hand_landmarks, frame_bgr.shape[1], frame_bgr.shape[0])
             self._history.append(raw)
             return self._update(raw, frame_height)
+
+        hidden = self._tip_from_visible_shaft(frame_bgr, hand_hint, metric_height)
+        if hidden is None:
+            hidden = self._hidden_tip(hand_landmarks, frame_bgr.shape[1], frame_bgr.shape[0])
+        if hidden is not None:
+            # The lead is hidden. Extend the part that is still visible.
+            self._missed = 0
+            self._rejected = 0
+            self._history.append(hidden)
+            return self._update(hidden, frame_height)
+
+        if (
+            lost_the_grip
+            and self._last is not None
+            and not self._last.occluded
+            and hand_hint is not None
+            and self._shaft_misses_the_grip(self._last, hand_hint, frame_height)
+        ):
+            self._last = None
+            self._history.clear()
+            self._shaft_length_px = None
 
         # Brief misses (motion blur, a finger over the tip) keep the last position;
         # longer ones report no pen rather than a guess.
@@ -183,6 +207,7 @@ class PenTracker:
             self._shaft_length_px = None
         if (
             self._last is not None
+            and not self._last.occluded
             and self._missed > 1
             and self._tip_is_on_paper(frame_bgr, self._last)
         ):
@@ -304,6 +329,7 @@ class PenTracker:
             axis=(float(new_axis[0]), float(new_axis[1])),
             confidence=raw.confidence,
             from_hand=raw.from_hand,
+            occluded=raw.occluded,
         )
 
     @staticmethod
@@ -367,6 +393,7 @@ class PenTracker:
             axis=raw.axis,
             confidence=raw.confidence,
             from_hand=raw.from_hand,
+            occluded=raw.occluded,
         )
         self._last = smoothed
         return smoothed
@@ -377,6 +404,156 @@ class PenTracker:
         self._rejected = 0
         self._history.clear()
         self._shaft_length_px = None
+        self._tip_past_grip = None
+        self._known_length = None
+
+    def _writing_grip(
+        self,
+        hand_landmarks,
+        width: int,
+        height: int,
+    ) -> tuple[np.ndarray, np.ndarray, float] | None:
+        """Thumb–index grip and finger axis, or None when the hand is not pinching."""
+        if not hand_landmarks or len(hand_landmarks) < 9:
+            return None
+        points = np.array(
+            [[landmark.x * width, landmark.y * height] for landmark in hand_landmarks],
+            dtype=np.float64,
+        )
+        geometry = self._hand_geometry(points)
+        if geometry is None:
+            return None
+        grip, axis, index_tip, finger_span = geometry
+        pinch = float(np.linalg.norm(points[4] - index_tip))
+        if pinch > 0.9 * finger_span:
+            return None
+        return grip, axis, finger_span
+
+    def _remember_length(self, raw: PenDetectionResult) -> None:
+        """Learn the full pen length while the lead is visible."""
+        if raw.occluded:
+            return
+        length = float(np.linalg.norm(np.subtract(raw.tip, raw.grip)))
+        if length < 10.0:
+            return
+        if self._known_length is None:
+            self._known_length = length
+        else:
+            self._known_length = 0.8 * self._known_length + 0.2 * length
+
+    def _tip_from_visible_shaft(
+        self,
+        frame_bgr,
+        hand_hint: np.ndarray | None,
+        metric_height: int | None,
+    ) -> PenDetectionResult | None:
+        """Extend the still-visible shaft to the lead once the pen length is known."""
+        if self._known_length is None or self._last is None:
+            return None
+        small, scale = self._prepare_search_image(frame_bgr, metric_height)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        segments = self._find_shaft_segments(hsv)
+        if not segments:
+            return None
+        previous_tip = np.array(self._last.tip, dtype=np.float64) * scale
+        hint = hand_hint * scale if hand_hint is not None else None
+        best = self._pick_shaft(segments, previous_tip, hint, int(self._lim(hsv.shape[0])))
+        if best is None:
+            return None
+        shaft = self._merge_collinear(best, segments)
+        proj = (shaft.points - shaft.center) @ shaft.direction
+        end_a = shaft.center + shaft.direction * float(proj.min())
+        end_b = shaft.center + shaft.direction * float(proj.max())
+        tip_end, back_end = self._orient_shaft(end_a, end_b, hsv.shape, previous_tip)
+        axis = tip_end - back_end
+        visible = float(np.linalg.norm(axis))
+        if visible < 1.0:
+            return None
+        axis /= visible
+        last_axis = np.subtract(self._last.tip, self._last.grip).astype(np.float64)
+        last_norm = float(np.linalg.norm(last_axis))
+        if last_norm < 1.0 or float(np.dot(axis, last_axis / last_norm)) < 0.9:
+            return None
+        known = self._known_length
+        visible_full = visible / scale
+        if visible_full < 0.45 * known or visible_full > 1.05 * known:
+            return None
+        back_full = back_end / scale
+        back_shift = float(np.linalg.norm(back_full - np.array(self._last.grip, dtype=np.float64)))
+        if back_shift > 0.2 * known:
+            return None
+        tip = back_full + axis * known
+        height = frame_bgr.shape[0]
+        jump = float(np.linalg.norm(tip - np.array(self._last.tip, dtype=np.float64)))
+        if jump > 0.1 * height:
+            return None
+        return PenDetectionResult(
+            tip=(float(tip[0]), float(tip[1])),
+            grip=(float(back_full[0]), float(back_full[1])),
+            axis=(float(axis[0]), float(axis[1])),
+            confidence=0.55,
+            from_hand=False,
+            occluded=True,
+        )
+
+    def _remember_tip_reach(self, raw: PenDetectionResult, hand_landmarks, width: int, height: int) -> None:
+        """Learn how far the lead sits past the fingers while the tip is visible."""
+        if raw.occluded:
+            return
+        writing = self._writing_grip(hand_landmarks, width, height)
+        if writing is None:
+            return
+        grip, finger_axis, _span = writing
+        pen_axis = np.array(raw.axis, dtype=np.float64)
+        norm = float(np.linalg.norm(pen_axis))
+        if norm < 1e-6:
+            return
+        pen_axis = pen_axis / norm
+        if float(np.dot(pen_axis, finger_axis)) < 0.0:
+            pen_axis = -pen_axis
+        reach = float(np.dot(np.array(raw.tip, dtype=np.float64) - grip, pen_axis))
+        if reach < 0.03 * height or reach > 0.45 * height:
+            return
+        if self._tip_past_grip is None:
+            self._tip_past_grip = reach
+        else:
+            self._tip_past_grip = 0.75 * self._tip_past_grip + 0.25 * reach
+
+    def _hidden_tip(self, hand_landmarks, width: int, height: int) -> PenDetectionResult | None:
+        """Place the lead from the live grip when the hand covers it."""
+        if self._tip_past_grip is None or self._last is None:
+            return None
+        writing = self._writing_grip(hand_landmarks, width, height)
+        if writing is None:
+            return None
+        grip, finger_axis, _span = writing
+        last_axis = np.array(self._last.axis, dtype=np.float64)
+        norm = float(np.linalg.norm(last_axis))
+        if norm < 1e-6:
+            return None
+        last_axis = last_axis / norm
+        if float(np.dot(finger_axis, last_axis)) < 0.35:
+            return None
+        axis = 0.65 * finger_axis + 0.35 * last_axis
+        axis_norm = float(np.linalg.norm(axis))
+        if axis_norm < 1e-6:
+            return None
+        axis = axis / axis_norm
+        tip = grip + axis * self._tip_past_grip
+        jump = float(np.linalg.norm(tip - np.array(self._last.tip, dtype=np.float64)))
+        if jump > 0.1 * height:
+            return None
+        shaft = float(np.linalg.norm(np.subtract(self._last.tip, self._last.grip)))
+        shaft = float(np.clip(shaft, 0.04 * height, 0.5 * height))
+        back = tip - axis * shaft
+        return PenDetectionResult(
+            tip=(float(tip[0]), float(tip[1])),
+            grip=(float(back[0]), float(back[1])),
+            axis=(float(axis[0]), float(axis[1])),
+            confidence=0.45,
+            from_hand=False,
+            occluded=True,
+        )
 
     def _stabilize_shaft_length(
         self,
